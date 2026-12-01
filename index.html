@@ -217,7 +217,7 @@ const hasEmptyResult = lines => lines.some(l => /^Результат:\s*$/.test(
 
 function parseMessage(msg, strict) {
   const lines = msg.lines.map(l => l.replace(/\s+$/, ''));
-  if (isExplosion(lines) || sideOf(lines) || hasEmptyResult(lines)) return null;
+  if ((!isForced(lines) && (isExplosion(lines) || sideOf(lines))) || hasEmptyResult(lines)) return null;
   const text = lines.join('\n');
   const r = /^не\s*застосов/i.test(lineValue(lines, 'Результат:')) ? parseFull(lines, msg)
     : text.includes('Результат:') ? parseLabeled(lines, msg) : parseLegacy(lines, msg, strict);
@@ -246,7 +246,11 @@ const isNotDetected = lines => NOT_DETECTED.test(lines.join(' ')) || isFarAcoust
 const OWN_WORDS = /(?<!\p{L})(?:свій|свої|наш|наші|гелікоптер|вихід|своєї)(?!\p{L})/iu;
 const isOwn = lines => OWN_WORDS.test(lines.join(' '));
 // Side tab a message belongs to instead of the report: 'exp' («Вибух»), 'own' («Свої»), 'nd' («Не виявлені або акустичні») or null.
-const sideOf = lines => (isExplosion(lines) ? 'exp' : isOwn(lines) ? 'own' : isNotDetected(lines) ? 'nd' : null);
+// Messages the person returned to the report by hand: the side-tab rules do not apply to them (stored by their text).
+const forced = new Set();
+const forcedKey = lines => lines.map(l => l.replace(/\s+$/, '')).join('\n').trim();
+const isForced = lines => forced.has(forcedKey(lines));
+const sideOf = lines => isForced(lines) ? null : (isExplosion(lines) ? 'exp' : isOwn(lines) ? 'own' : isNotDetected(lines) ? 'nd' : null);
 
 // Only labels specific to a target report: daily status messages also use Підрозділ/Позивний/Н.П./Зброя.
 const REPORT_LABEL = /^(?:№ цілі|Результат|Опис|Причина незнищення):/;
@@ -616,9 +620,11 @@ function buildDocx(paras) {
   ]);
 }
 
-const STORE = 'chronology.v2', THEME = 'chronology.theme', MSGS = 'chronology.msgs.v1', WORDS = 'chronology.words', BAD = 'chronology.bad.v1', DONE = 'chronology.baddone.v1', NDET = 'chronology.ndet.v1', OWN = 'chronology.own.v1', EXP = 'chronology.exp.v1';
+const STORE = 'chronology.v2', THEME = 'chronology.theme', MSGS = 'chronology.msgs.v1', WORDS = 'chronology.words', BAD = 'chronology.bad.v1', DONE = 'chronology.baddone.v1', NDET = 'chronology.ndet.v1', OWN = 'chronology.own.v1', EXP = 'chronology.exp.v1', FORCED = 'chronology.forced.v1';
 const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; /* storage may be blocked or full */ } };
+
+try { JSON.parse(lsGet(FORCED) || '[]').forEach(k => forced.add(k)); } catch { /* ignore broken storage */ }
 
 // ===================== presentation =====================
 const $ = id => document.getElementById(id);
@@ -806,13 +812,28 @@ function visibleNd() {
     .sort((x, y) => placeKey(x.at).localeCompare(placeKey(y.at))).map(x => x.n);
 }
 
-function ndCard(n) {
-  const card = document.createElement('div'), head = document.createElement('p'), body = document.createElement('p');
-  card.className = 'bad-item'; head.className = 'b'; body.style.whiteSpace = 'pre-wrap';
+function ndCard(n, kind) {
+  const card = document.createElement('div'), head = document.createElement('p'), body = document.createElement('p'), row = document.createElement('div');
+  card.className = 'bad-item'; head.className = 'b'; body.style.whiteSpace = 'pre-wrap'; row.className = 'row';
   head.textContent = [n.date, n.time, n.source].filter(Boolean).join(' · ');
   body.textContent = n.text;
-  card.append(head, body);
+  row.append(mkBtn('Повернути у звіт', '', () => returnToReport(n, kind)));
+  card.append(head, body, row);
   return card;
+}
+
+/** Manual override: takes a message out of «Вибух» / «Свої» / «Не виявлені» and puts it into the report (the side-tab rules are skipped for its text). */
+function returnToReport(n, kind) {
+  const lines = n.text.split('\n');
+  forced.add(forcedKey(lines)); forced.add(forcedKey(repairLines(lines)));
+  lsSet(FORCED, JSON.stringify([...forced]));
+  const { r, mode } = toRecord(n, false);
+  if (kind === 'nd') { ndet = ndet.filter(x => x !== n); lsSet(NDET, JSON.stringify(ndet)); }
+  else if (kind === 'own') { own = own.filter(x => x !== n); lsSet(OWN, JSON.stringify(own)); }
+  else { expl = expl.filter(x => x !== n); lsSet(EXP, JSON.stringify(expl)); }
+  const added = addRecords([r]);
+  status((added ? 'Повернуто у звіт' + (mode === 'asis' ? ' (текст як є: формат не розпізнано)' : '') + '.' : 'Такий запис у звіті вже є, зі списку прибрано.')
+    + (matches(r, readFilter()) ? '' : ' Він не підпадає під поточний фільтр: натисніть «Скинути фільтр».'));
 }
 
 function renderNd() {
@@ -824,7 +845,7 @@ function renderNd() {
   });
   $('nd').replaceChildren(...(!ndet.length ? [msg('Повідомлень «не виявлено» й акустичних цілей немає.')]
     : !vis.length ? [msg(`За датою й часом фільтра таких повідомлень немає (у списку всього: ${ndet.length}).`), clear]
-    : [...vis.map(ndCard), clear]));
+    : [...vis.map(n => ndCard(n, 'nd')), clear]));
 }
 
 /** «Свої» messages inside the same date and time window as the report. */
@@ -845,7 +866,7 @@ function renderOwn() {
   });
   $('own').replaceChildren(...(!own.length ? [msg('Повідомлень зі словами «свій», «наш», «гелікоптер», «вихід» немає.')]
     : !vis.length ? [msg(`За датою й часом фільтра таких повідомлень немає (у списку всього: ${own.length}).`), clear]
-    : [...vis.map(ndCard), clear]));
+    : [...vis.map(n => ndCard(n, 'own')), clear]));
 }
 
 /** «Вибух» messages inside the same date and time window as the report. */
@@ -866,7 +887,7 @@ function renderExp() {
   });
   $('exp').replaceChildren(...(!expl.length ? [msg('Повідомлень «Результат: вибух» і «Результат: -» немає.')]
     : !vis.length ? [msg(`За датою й часом фільтра таких повідомлень немає (у списку всього: ${expl.length}).`), clear]
-    : [...vis.map(ndCard), clear]));
+    : [...vis.map(n => ndCard(n, 'exp')), clear]));
 }
 
 function setTab(name) {
